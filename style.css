@@ -88,7 +88,14 @@ img {
 }
 
 .radio__input {
-    display: none;
+    /* Visually hidden, but still focusable/keyboard-operable - unlike
+       display:none, which pulls a control out of the tab order entirely
+       and leaves keyboard users unable to reach these radios at all. */
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
 }
 
 .radio__label {
@@ -109,11 +116,17 @@ img {
     background: rgb(0, 95, 158);
 }
 
+.radio__input:focus-visible+.radio__label {
+    outline: 2px solid #fff;
+    outline-offset: 2px;
+}
+
 #flashSizeRow[hidden] {
     display: none;
 }
 
 .row-label {
+    display: block;
     font-size: 14px;
     color: #ccc;
     margin-bottom: 6px;

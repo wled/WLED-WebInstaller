@@ -107,7 +107,10 @@
    * by ESP Web Tools exactly like a static file path). Cached per
    * (file, size) - the same pair is requested by every firmware variant of
    * every release in the dropdown, so without this every one of them would
-   * re-fetch and re-hash the same bytes.
+   * re-fetch and re-hash the same bytes. A failed attempt (network error,
+   * bad response) removes its own cache entry instead of caching the
+   * rejection forever - a transient failure shouldn't permanently break
+   * this (file, size) pair for the rest of the page session.
    */
   function getPatchedBootloaderUrl(fileName, flashSizeId) {
     const key = fileName + '|' + flashSizeId;
@@ -117,6 +120,10 @@
         .then(function (buf) { return patchBootloaderFlashSize(buf, flashSizeId); })
         .then(function (patched) {
           return URL.createObjectURL(new Blob([patched], { type: 'application/octet-stream' }));
+        })
+        .catch(function (err) {
+          bootloaderPatchCache.delete(key);
+          throw err;
         }));
     }
     return bootloaderPatchCache.get(key);
@@ -300,6 +307,12 @@
       // offset is 0x0 (confirmed via esptool's
       // CHIP_DEFS["esp32c6"].BOOTLOADER_FLASH_OFFSET), same as ESP32-C3/-S3.
       flashSizes: ['4MB', '8MB', '16MB'],
+      // flashSizes is the Custom tab's full list; releaseFlashSizes narrows
+      // what the release-driven flow treats as a real match for the one
+      // published 4MB asset (see resolveSuffix) - 8MB/16MB stay reachable
+      // only through the Custom tab until they've seen real-hardware use,
+      // same conservative stance as the "Dual/Octal unverified" note below.
+      releaseFlashSizes: ['4MB'],
       flashModes: ['qio'],
       bootParts: (flashSizeId) => {
         // Only 8MB/16MB are patched; any other value (including a stray
@@ -685,7 +698,8 @@
   function resolveSuffix(entry, chip, flashSizeId) {
     if (!hasFlashAxis(entry)) {
       if (!flashSizeId) return entry;
-      const sizes = (CHIP_CONFIG[chip] && CHIP_CONFIG[chip].flashSizes) || [];
+      const config = CHIP_CONFIG[chip];
+      const sizes = (config && (config.releaseFlashSizes || config.flashSizes)) || [];
       return sizes.indexOf(flashSizeId) !== -1 ? entry : null;
     }
     if (!flashSizeId) return entry[CHIP_CONFIG[chip].defaultFlashSize];
@@ -846,7 +860,8 @@
     const chipEntries = VARIANTS[variantName];
 
     function fixedSizes(chip) {
-      return (CHIP_CONFIG[chip] && CHIP_CONFIG[chip].flashSizes) || [];
+      const config = CHIP_CONFIG[chip];
+      return (config && (config.releaseFlashSizes || config.flashSizes)) || [];
     }
 
     const axisChips = Object.keys(chipEntries).filter(function (chip) {
@@ -933,64 +948,82 @@
   // Dropdown population
   // ---------------------------------------------------------------------
 
+  /** True if a variant's availability data shows at least one real chip/size match. */
+  function hasAnyMatch(flashSizeAvailability) {
+    return Object.keys(flashSizeAvailability.chipsBySize).some(function (size) {
+      return flashSizeAvailability.chipsBySize[size].length > 0;
+    });
+  }
+
   /**
-   * Create a single <option> element for a release. All variant x flash-size
-   * x memory-type x flash-mode manifests are pre-generated as blob URLs and
-   * stashed on the option so the UI code can look them up synchronously.
-   * The memory-type/flash-mode fan-out only happens for "normal" (the only
-   * variant with these alternate builds) - every other variant just
-   * generates one manifest per flash size, stored under the
-   * "standard|default" key, same as before these axes existed. Memory type
-   * and flash mode are independent per-chip overrides within the same
-   * manifest (see generateManifest), so every combination of the two needs
-   * its own manifest - stored under a composite "memTypeId|flashModeId" key
-   * rather than a third nesting level.
+   * Create a single <option> element for a release. Only cheap,
+   * fetch-free availability data (which chip/size/mode/memtype
+   * combinations have a real matching asset - see getFlashSizeAvailability
+   * et al.) is computed up front; manifests themselves are built lazily,
+   * on demand, by getManifestUrlLazy/getHub75ManifestUrlLazy the first
+   * time a given combination is actually selected - see setManifest. This
+   * is what makes createOption synchronous: unlike generateManifest, none
+   * of the availability checks ever call a chip's bootParts, so nothing
+   * here fetches or patches a bootloader.
    */
-  async function createOption(release) {
+  function createOption(release) {
     const opt = document.createElement('option');
     opt.textContent = getDisplayVersion(release);
 
-    const manifests = {}; // variant -> flashSizeId -> "memTypeId|flashModeId" -> manifest URL
-    const availability = {}; // variant -> { hasAxis, availability }
+    const availability = {}; // variant -> { hasAxis, chipsBySize }
+    const variantHasAny = {}; // variant -> bool (replaces the old "opt._manifests[id] exists" check)
     let hasPlain = false;
 
     for (const variantName in VARIANTS) {
-      const bySize = {};
-      for (const fs of FLASH_SIZES) {
-        const byKey = {};
-        const memTypeIds = variantName === 'normal' ? MEMORY_TYPE_IDS : [DEFAULT_MEMORY_TYPE];
-        const flashModeIds = variantName === 'normal' ? FLASH_MODE_IDS : [DEFAULT_FLASH_MODE];
-        for (const memId of memTypeIds) {
-          for (const modeId of flashModeIds) {
-            const manifest = await generateManifest(release, variantName, fs.id, memId, modeId);
-            if (manifest) byKey[memId + '|' + modeId] = createManifestUrl(manifest);
-          }
-        }
-        if (Object.keys(byKey).length > 0) bySize[fs.id] = byKey;
-      }
       availability[variantName] = getFlashSizeAvailability(release, variantName);
-      if (Object.keys(bySize).length > 0) {
-        manifests[variantName] = bySize;
-        if (variantName === 'normal') hasPlain = true;
-      }
+      variantHasAny[variantName] = hasAnyMatch(availability[variantName]);
+      if (variantName === 'normal' && variantHasAny[variantName]) hasPlain = true;
     }
 
-    manifests.hub75 = {};
     const hub75Availability = {};
-    for (const layout of HUB75_LAYOUTS) {
-      const manifest = await generateHub75Manifest(release, layout.id);
-      hub75Availability[layout.id] = !!manifest;
-      if (manifest) manifests.hub75[layout.id] = createManifestUrl(manifest);
-    }
-    if (Object.keys(manifests.hub75).length === 0) delete manifests.hub75;
+    HUB75_LAYOUTS.forEach(function (layout) {
+      hub75Availability[layout.id] = !!findAsset(release.assets, layout.suffix);
+    });
+    variantHasAny.hub75 = Object.keys(hub75Availability).some(function (id) { return hub75Availability[id]; });
 
     if (!hasPlain) return null;
 
-    opt._manifests = manifests;
     opt._flashAvailability = availability;
+    opt._variantHasAny = variantHasAny;
     opt._hub75Availability = hub75Availability;
     opt._release = release;
+    opt._manifestCache = {}; // lazily filled per-combination, see getManifestUrlLazy
     return opt;
+  }
+
+  /**
+   * Look up (or lazily build) the manifest blob URL for one variant/size/
+   * memtype/mode combination on a release option, caching the result on
+   * the option itself so re-selecting the same combination later in the
+   * session is instant. The actual fetch+patch work (getPatchedBootloaderUrl)
+   * only ever happens here, the first time a given combination is asked
+   * for - see the module-level comment on bootloaderPatchCache for why
+   * that part is cached too, independent of this per-option cache.
+   */
+  function getManifestUrlLazy(opt, variantName, flashSizeId, memTypeId, flashModeId) {
+    const key = variantName + '|' + flashSizeId + '|' + memTypeId + '|' + flashModeId;
+    if (!opt._manifestCache[key]) {
+      opt._manifestCache[key] = generateManifest(opt._release, variantName, flashSizeId, memTypeId, flashModeId)
+        .then(function (manifest) { return manifest ? createManifestUrl(manifest) : null; })
+        .catch(function (err) { delete opt._manifestCache[key]; throw err; });
+    }
+    return opt._manifestCache[key];
+  }
+
+  /** Same idea as getManifestUrlLazy, for a single HUB75 layout. */
+  function getHub75ManifestUrlLazy(opt, layoutId) {
+    const key = 'hub75|' + layoutId;
+    if (!opt._manifestCache[key]) {
+      opt._manifestCache[key] = generateHub75Manifest(opt._release, layoutId)
+        .then(function (manifest) { return manifest ? createManifestUrl(manifest) : null; })
+        .catch(function (err) { delete opt._manifestCache[key]; throw err; });
+    }
+    return opt._manifestCache[key];
   }
 
   /**
@@ -1121,7 +1154,7 @@
     VARIANT_IDS.forEach(function (id) {
       const input = document.getElementById(id);
       const label = document.getElementById(id + '_label');
-      const available = !!(opt._manifests && opt._manifests[id]);
+      const available = !!(opt._variantHasAny && opt._variantHasAny[id]);
       input.disabled = !available;
       label.classList.toggle('disabled__label', !available);
       label.classList.toggle('radio__label', available);
@@ -1311,18 +1344,50 @@
     }
   }
 
-  /** Apply current release/variant/size selections and set install manifest URL. */
-  function setManifest() {
+  /**
+   * Shared by setManifest/applyCustomManifest: bumped at the start of
+   * either, so a result from a now-superseded call (an older selection,
+   * or a mode switch that happened while a fetch+patch was still in
+   * flight) can tell it's stale and skip applying itself instead of
+   * overwriting whatever the latest call already set.
+   */
+  let manifestGeneration = 0;
+
+  /**
+   * Apply current release/variant/size selections and set install manifest
+   * URL. Async: the manifest for whichever combination is now selected is
+   * built lazily on first use (see getManifestUrlLazy/getHub75ManifestUrlLazy)
+   * rather than looked up from an all-combinations-precomputed table, so
+   * this may need to actually fetch+patch a bootloader. installBtn is
+   * disabled for that gap - same convention as the Custom firmware tab's
+   * applyCustomManifest - and restored to the release-driven flow's own
+   * enabled state (gated on proxyHealthOk - true only once the one-time
+   * proxy check has actually *succeeded*, not merely started - exactly
+   * like onUiModeChange's release-driven branch, which now just calls
+   * this instead of also doing its own restore) once the manifest is
+   * ready. The old per-combination fallback-to-any-available-key dance is
+   * gone: updateFlashSizeAvailability/updateMemoryTypeAvailability/
+   * updateFlashModeAvailability (called below, before the corrected
+   * selections are read) already correct the checked radio to one that's
+   * actually available, so the combination this function asks
+   * getManifestUrlLazy for is always one getFlashSizeAvailability already
+   * confirmed has a real match.
+   */
+  async function setManifest() {
+    const myGeneration = ++manifestGeneration;
     const opt = currentOption();
-    if (!opt || !opt._manifests) return;
+    if (!opt) return;
 
     updateVariantAvailability(opt);
     let variantName = selectedVariant();
-    if (!opt._manifests[variantName]) {
+    if (!opt._variantHasAny[variantName]) {
       resetVariant();
       variantName = 'normal';
     }
     updateSecondaryRow(opt, variantName);
+
+    const installBtn = document.getElementById('installBtn');
+    installBtn.disabled = true;
 
     let manifestUrl;
     if (variantName === 'hub75') {
@@ -1330,8 +1395,7 @@
       document.getElementById('flashModeRow').hidden = true;
 
       const layoutId = selectedLayout();
-      manifestUrl = opt._manifests.hub75[layoutId]
-        || opt._manifests.hub75[Object.keys(opt._manifests.hub75)[0]];
+      manifestUrl = await getHub75ManifestUrlLazy(opt, layoutId);
     } else {
       // Read flash size fresh - updateSecondaryRow (via updateFlashSizeAvailability)
       // may have just corrected the checked button to a still-available one.
@@ -1339,17 +1403,22 @@
       updateMemoryTypeAvailability(opt, variantName, flashSizeId);
       updateFlashModeAvailability(opt, variantName, flashSizeId);
 
-      const byKey = opt._manifests[variantName][flashSizeId]
-        || opt._manifests[variantName][Object.keys(opt._manifests[variantName])[0]];
       // Same idea: read memory type / flash mode after their own update*Availability corrections above.
-      const key = selectedMemoryType() + '|' + selectedFlashMode();
-      manifestUrl = byKey[key] || byKey[Object.keys(byKey)[0]];
+      const memTypeId = selectedMemoryType();
+      const flashModeId = selectedFlashMode();
+      manifestUrl = await getManifestUrlLazy(opt, variantName, flashSizeId, memTypeId, flashModeId);
     }
+
+    // A newer call (another selection, or a switch to Custom mode) started
+    // while the await above was in flight - let that one own the final
+    // state instead of clobbering it with this now-stale result.
+    if (myGeneration !== manifestGeneration || selectedUiMode() === 'custom') return;
 
     forceBasicMode();
 
     document.getElementById('inst').setAttribute('manifest', manifestUrl);
     document.getElementById('verstr').textContent = opt.text;
+    installBtn.disabled = !proxyHealthOk;
   }
 
   /** Reset variant selection to the default "normal" option. */
@@ -1374,20 +1443,39 @@
     document.getElementById('serialHelp').hidden = false;
   }
 
-  /** Show a release-loading failure panel. */
+  /**
+   * Show a release-loading failure panel. Hides only the release-driven
+   * panel, not the whole #flasher - the mode switcher and Custom tab
+   * don't depend on GitHub releases loading at all, so a user flashing
+   * their own file shouldn't lose access to that just because the
+   * release list failed to fetch.
+   */
   function showLoadError() {
-    document.getElementById('flasher').hidden = true;
+    document.getElementById('releaseDrivenPanel').hidden = true;
     document.getElementById('loadError').hidden = false;
   }
 
-  /** Show a download-blocked panel when firmware bytes cannot be fetched. */
+  /**
+   * Show a download-blocked panel when firmware bytes cannot be fetched.
+   * Same reasoning as showLoadError: only the release-driven panel is
+   * hidden - the Custom tab flashes a locally-provided file through
+   * locally-hosted boot assets, neither of which goes through the
+   * download.wled.me mirror this check is validating.
+   */
   function showProxyBlocked() {
-    document.getElementById('flasher').hidden = true;
+    document.getElementById('releaseDrivenPanel').hidden = true;
     document.getElementById('proxyBlocked').hidden = false;
   }
 
-  /** Recompute selected manifest after release changes. */
+  /**
+   * Recompute selected manifest after release changes. Custom mode's
+   * manifest is independent of the release dropdown, so a release change
+   * firing while Custom is active (e.g. the initial release list finishing
+   * to load after the user already switched to Custom) must not replace
+   * it with a release manifest.
+   */
   function applySelection() {
+    if (selectedUiMode() === 'custom') return;
     resetVariant();
     setManifest();
   }
@@ -1403,7 +1491,8 @@
   // asset URL, and refuse to enable Install until we know real firmware
   // bytes come back.
 
-  let proxyHealthChecked = false;
+  let proxyHealthChecked = false; // true once the one-time check has started (success or not)
+  let proxyHealthOk = false; // true only once it has actually succeeded
 
   /** Pick a real firmware asset URL for verifying the download mirror. */
   function getHealthCheckUrl(release) {
@@ -1447,8 +1536,13 @@
           if (buf.byteLength === 0) throw new Error('Download mirror returned empty response');
           const view = new Uint8Array(buf);
           if (view[0] !== 0xE9) throw new Error('Download mirror returned invalid firmware data (no ESP image magic byte)');
-          document.getElementById('installBtn').disabled = false;
+          proxyHealthOk = true;
           document.getElementById('proxyChecking').hidden = true;
+          // Custom mode has its own enabled state (file chosen or not),
+          // entirely independent of this release-download check - only
+          // touch installBtn here if a release mode is the one actually
+          // showing right now.
+          if (selectedUiMode() !== 'custom') document.getElementById('installBtn').disabled = false;
         });
       })
       .catch(function (err) {
@@ -1608,14 +1702,27 @@
     };
   }
 
-  /** Rebuild and apply the Custom-mode manifest from the current selections, or disable Install if no file is chosen yet. */
+  /**
+   * Rebuild and apply the Custom-mode manifest from the current
+   * selections, or disable Install if no file is chosen yet. Install is
+   * disabled up front, before the rebuild - the previous selection's
+   * manifest might still be attached and able to flash it, but it no
+   * longer matches what the UI shows as selected. A failed rebuild (e.g.
+   * a bootloader fetch error) is caught rather than left as an unhandled
+   * rejection, leaving Install disabled instead of stuck on a stale
+   * manifest; getPatchedBootloaderUrl/getManifestUrlLazy's own caches
+   * drop a failed attempt's entry so the next call here can retry it
+   * instead of replaying the same rejection forever. Guarded by the same
+   * generation counter as setManifest, for the same reason: a result from
+   * a superseded call (an older chip/size/mode pick, or a mode switch
+   * away from Custom) must not overwrite whatever the latest call set.
+   */
   async function applyCustomManifest() {
+    const myGeneration = ++manifestGeneration;
     const file = document.getElementById('customFirmwareInput').files[0];
     const installBtn = document.getElementById('installBtn');
-    if (!file) {
-      installBtn.disabled = true;
-      return;
-    }
+    installBtn.disabled = true;
+    if (!file) return;
 
     const chip = document.getElementById('customChipSelect').value;
     const sizeChecked = document.querySelector('#customFlashSizeOptions input:checked');
@@ -1623,7 +1730,16 @@
     const flashSizeId = sizeChecked ? sizeChecked.value : CHIP_CONFIG[chip].defaultFlashSize;
     const flashModeId = modeChecked ? modeChecked.value : null;
 
-    const manifest = await buildCustomManifest(chip, flashSizeId, flashModeId, file);
+    let manifest;
+    try {
+      manifest = await buildCustomManifest(chip, flashSizeId, flashModeId, file);
+    } catch (err) {
+      console.warn('Failed to build the Custom firmware manifest.', err);
+      if (myGeneration === manifestGeneration) installBtn.disabled = true;
+      return;
+    }
+
+    if (myGeneration !== manifestGeneration || selectedUiMode() !== 'custom') return;
     document.getElementById('inst').setAttribute('manifest', createManifestUrl(manifest));
     installBtn.disabled = false;
   }
@@ -1632,23 +1748,24 @@
   function onUiModeChange() {
     const mode = selectedUiMode();
     const isCustom = mode === 'custom';
-    document.getElementById('releaseDrivenPanel').hidden = isCustom;
+    // A load/proxy-mirror error leaves releaseDrivenPanel hidden with its
+    // own error panel shown in its place (see showLoadError/showProxyBlocked)
+    // - switching to a non-Custom mode must not blindly re-reveal it, since
+    // that'd show an empty/broken release panel alongside the error message.
+    const releaseBroken = !document.getElementById('loadError').hidden
+      || !document.getElementById('proxyBlocked').hidden;
+    document.getElementById('releaseDrivenPanel').hidden = isCustom || releaseBroken;
     document.getElementById('customPanel').hidden = !isCustom;
 
     if (isCustom) {
       renderCustomSizeAndModeOptions(document.getElementById('customChipSelect').value);
       applyCustomManifest();
-    } else {
+    } else if (!releaseBroken) {
+      // setManifest() now handles installBtn.disabled itself (disabled
+      // while it lazily builds/looks up the current combination's
+      // manifest, restored to !proxyHealthOk once ready) - no need to
+      // separately undo whatever applyCustomManifest() left it as.
       setManifest();
-      // applyCustomManifest() may have just disabled installBtn (no file
-      // chosen) - restore the release-driven enabled state, which is
-      // otherwise only ever set by checkProxyHealth()'s one-time check.
-      // If that check is still pending, leave it disabled (matches the
-      // page's own initial state before the first check resolves); if it
-      // already ran, the mirror wasn't blocked (showProxyBlocked() would
-      // have hidden the whole #flasher panel, including this radio group,
-      // making this branch unreachable in that case).
-      document.getElementById('installBtn').disabled = !proxyHealthChecked;
     }
   }
 
