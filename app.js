@@ -384,6 +384,10 @@
       // Bootloader offset is 0x2000, same as ESP32-C5 (confirmed via
       // esptool's CHIP_DEFS["esp32p4"].BOOTLOADER_FLASH_OFFSET).
       flashSizes: ['16MB', '32MB'],
+      // Same reasoning as ESP32-C6's releaseFlashSizes above: 32MB is
+      // Custom-tab-only until it's seen real-hardware use - the release
+      // flow stays restricted to the one real 16MB asset.
+      releaseFlashSizes: ['16MB'],
       flashModes: ['qio'],
       bootParts: (flashSizeId) => {
         if (flashSizeId === '32MB') {
@@ -1354,6 +1358,16 @@
   let manifestGeneration = 0;
 
   /**
+   * The generation currently being built by setManifest/applyCustomManifest,
+   * or 0 when neither has work in flight. Lets checkProxyHealth's success
+   * callback tell "a build for the current selection is still running" from
+   * "nothing is running, safe to flip Install on" - otherwise completing the
+   * one-time proxy check could enable Install a moment before the manifest
+   * it would install is actually ready.
+   */
+  let pendingManifestBuild = 0;
+
+  /**
    * Apply current release/variant/size selections and set install manifest
    * URL. Async: the manifest for whichever combination is now selected is
    * built lazily on first use (see getManifestUrlLazy/getHub75ManifestUrlLazy)
@@ -1375,8 +1389,9 @@
    */
   async function setManifest() {
     const myGeneration = ++manifestGeneration;
+    pendingManifestBuild = myGeneration;
     const opt = currentOption();
-    if (!opt) return;
+    if (!opt) { pendingManifestBuild = 0; return; }
 
     updateVariantAvailability(opt);
     let variantName = selectedVariant();
@@ -1390,23 +1405,32 @@
     installBtn.disabled = true;
 
     let manifestUrl;
-    if (variantName === 'hub75') {
-      document.getElementById('memoryTypeRow').hidden = true;
-      document.getElementById('flashModeRow').hidden = true;
+    try {
+      if (variantName === 'hub75') {
+        document.getElementById('memoryTypeRow').hidden = true;
+        document.getElementById('flashModeRow').hidden = true;
 
-      const layoutId = selectedLayout();
-      manifestUrl = await getHub75ManifestUrlLazy(opt, layoutId);
-    } else {
-      // Read flash size fresh - updateSecondaryRow (via updateFlashSizeAvailability)
-      // may have just corrected the checked button to a still-available one.
-      const flashSizeId = selectedFlashSize();
-      updateMemoryTypeAvailability(opt, variantName, flashSizeId);
-      updateFlashModeAvailability(opt, variantName, flashSizeId);
+        const layoutId = selectedLayout();
+        manifestUrl = await getHub75ManifestUrlLazy(opt, layoutId);
+      } else {
+        // Read flash size fresh - updateSecondaryRow (via updateFlashSizeAvailability)
+        // may have just corrected the checked button to a still-available one.
+        const flashSizeId = selectedFlashSize();
+        updateMemoryTypeAvailability(opt, variantName, flashSizeId);
+        updateFlashModeAvailability(opt, variantName, flashSizeId);
 
-      // Same idea: read memory type / flash mode after their own update*Availability corrections above.
-      const memTypeId = selectedMemoryType();
-      const flashModeId = selectedFlashMode();
-      manifestUrl = await getManifestUrlLazy(opt, variantName, flashSizeId, memTypeId, flashModeId);
+        // Same idea: read memory type / flash mode after their own update*Availability corrections above.
+        const memTypeId = selectedMemoryType();
+        const flashModeId = selectedFlashMode();
+        manifestUrl = await getManifestUrlLazy(opt, variantName, flashSizeId, memTypeId, flashModeId);
+      }
+    } catch (err) {
+      console.warn('Failed to build the release manifest for the current selection.', err);
+      if (myGeneration === manifestGeneration) {
+        pendingManifestBuild = 0;
+        installBtn.disabled = true;
+      }
+      return;
     }
 
     // A newer call (another selection, or a switch to Custom mode) started
@@ -1414,6 +1438,17 @@
     // state instead of clobbering it with this now-stale result.
     if (myGeneration !== manifestGeneration || selectedUiMode() === 'custom') return;
 
+    // No chip actually matches this combination (e.g. Basic mode's fixed
+    // 4MB default isn't a real size for the current release/variant) -
+    // leave Install disabled rather than attach a null/invalid manifest.
+    if (!manifestUrl) {
+      console.warn('No firmware asset matches the current selection.');
+      pendingManifestBuild = 0;
+      installBtn.disabled = true;
+      return;
+    }
+
+    pendingManifestBuild = 0;
     forceBasicMode();
 
     document.getElementById('inst').setAttribute('manifest', manifestUrl);
@@ -1541,8 +1576,14 @@
           // Custom mode has its own enabled state (file chosen or not),
           // entirely independent of this release-download check - only
           // touch installBtn here if a release mode is the one actually
-          // showing right now.
-          if (selectedUiMode() !== 'custom') document.getElementById('installBtn').disabled = false;
+          // showing right now. Also leave it alone if a manifest build is
+          // still in flight (pendingManifestBuild) - that build's own
+          // completion already applies the right final state once it's
+          // actually ready, and flipping Install on here first would let
+          // it be clicked before the manifest it would install exists.
+          if (selectedUiMode() !== 'custom' && pendingManifestBuild === 0) {
+            document.getElementById('installBtn').disabled = false;
+          }
         });
       })
       .catch(function (err) {
@@ -1719,10 +1760,11 @@
    */
   async function applyCustomManifest() {
     const myGeneration = ++manifestGeneration;
+    pendingManifestBuild = myGeneration;
     const file = document.getElementById('customFirmwareInput').files[0];
     const installBtn = document.getElementById('installBtn');
     installBtn.disabled = true;
-    if (!file) return;
+    if (!file) { pendingManifestBuild = 0; return; }
 
     const chip = document.getElementById('customChipSelect').value;
     const sizeChecked = document.querySelector('#customFlashSizeOptions input:checked');
@@ -1735,11 +1777,15 @@
       manifest = await buildCustomManifest(chip, flashSizeId, flashModeId, file);
     } catch (err) {
       console.warn('Failed to build the Custom firmware manifest.', err);
-      if (myGeneration === manifestGeneration) installBtn.disabled = true;
+      if (myGeneration === manifestGeneration) {
+        pendingManifestBuild = 0;
+        installBtn.disabled = true;
+      }
       return;
     }
 
     if (myGeneration !== manifestGeneration || selectedUiMode() !== 'custom') return;
+    pendingManifestBuild = 0;
     document.getElementById('inst').setAttribute('manifest', createManifestUrl(manifest));
     installBtn.disabled = false;
   }
@@ -1766,6 +1812,16 @@
       // manifest, restored to !proxyHealthOk once ready) - no need to
       // separately undo whatever applyCustomManifest() left it as.
       setManifest();
+    } else {
+      // Switching to Basic/Advanced while the release flow is broken: there's
+      // nothing to build, and whatever applyCustomManifest() left attached
+      // (a working Custom manifest, possibly Install-enabled) must not stay
+      // installable under a release-mode label it no longer matches.
+      // Bumping the generation also invalidates any build still in flight,
+      // so it can't apply itself and re-enable Install after this.
+      ++manifestGeneration;
+      pendingManifestBuild = 0;
+      document.getElementById('installBtn').disabled = true;
     }
   }
 

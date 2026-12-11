@@ -117,8 +117,11 @@ img {
 }
 
 .radio__input:focus-visible+.radio__label {
+    /* Inset, not outset: .radio clips overflow, so an outward-offset
+       outline would be clipped away right where it's most needed (the
+       first/last items in the group). */
     outline: 2px solid #fff;
-    outline-offset: 2px;
+    outline-offset: -2px;
 }
 
 #flashSizeRow[hidden] {
