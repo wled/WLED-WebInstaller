@@ -79,11 +79,14 @@
           <label class="radio__label" for="uimode_basic" id="uimode_basic_label" data-i18n="uiModeBasic">Basic</label>
           <input class="radio__input" type="radio" value="advanced" name="uimode" id="uimode_advanced">
           <label class="radio__label" for="uimode_advanced" id="uimode_advanced_label" data-i18n="uiModeAdvanced">Advanced</label>
+          <input class="radio__input" type="radio" value="custom" name="uimode" id="uimode_custom">
+          <label class="radio__label" for="uimode_custom" id="uimode_custom_label" data-i18n="uiModeCustom">Custom</label>
         </div>
         <div class="row-hint" data-i18n="uiModeHint">Basic keeps things simple: pick a version and install at 4MB. Switch to Advanced for flash size, memory type, flash mode, and HUB75 layout options.</div>
       </div>
       <br>
 
+      <div id="releaseDrivenPanel">
       <select id="ver" class="btn" data-i18n-aria-label="versionSelectLabel">
         <option data-i18n="loadingVersions">Loading versions...</option>
       </select><br>
@@ -119,6 +122,8 @@
           <label class="radio__label" for="fs_8MB" id="fs_8MB_label">8MB</label>
           <input class="radio__input" type="radio" value="16MB" name="flashsize" id="fs_16MB">
           <label class="radio__label" for="fs_16MB" id="fs_16MB_label">16MB</label>
+          <input class="radio__input" type="radio" value="32MB" name="flashsize" id="fs_32MB">
+          <label class="radio__label" for="fs_32MB" id="fs_32MB_label">32MB</label>
         </div>
         <table class="flash-size-chart" id="flashSizeChart">
           <thead>
@@ -133,6 +138,7 @@
             <tr id="fsChart_4MB"><td>4MB</td><td id="fsChart_4MB_chips"></td></tr>
             <tr id="fsChart_8MB"><td>8MB</td><td id="fsChart_8MB_chips"></td></tr>
             <tr id="fsChart_16MB"><td>16MB</td><td id="fsChart_16MB_chips"></td></tr>
+            <tr id="fsChart_32MB"><td>32MB</td><td id="fsChart_32MB_chips"></td></tr>
           </tbody>
         </table>
         <div class="row-hint" data-i18n="flashSizeHint">Pick the flash size that matches your board - see the chart above for which chip families use each size.</div>
@@ -217,6 +223,32 @@
         <div class="row-hint" data-i18n="layoutHint">Pick the board matching your HUB75 setup - see the chart above for the chip and flash size it needs.</div>
       </div>
       <br>
+      </div>
+
+      <div id="customPanel" hidden>
+        <div class="row-hint" data-i18n="customHint">For your own compiled firmware - a custom usermods build, or a WLED CI build artifact. Pick the chip, flash size, and flash mode yourself; none of it is detected from the file.</div>
+        <br>
+
+        <label class="row-label" for="customFirmwareInput" data-i18n="customFirmwareLabel">Firmware file:</label>
+        <input type="file" id="customFirmwareInput" accept=".bin">
+        <br><br>
+
+        <label class="row-label" for="customChipSelect" data-i18n="customChipLabel">Chip:</label>
+        <select id="customChipSelect" class="btn"></select>
+        <br><br>
+
+        <div id="customFlashSizeRow">
+          <div class="row-label" data-i18n="flashSize">Flash size:</div>
+          <div class="radio" id="customFlashSizeOptions"></div>
+        </div>
+        <br>
+
+        <div id="customFlashModeRow">
+          <div class="row-label" data-i18n="flashMode">Flash mode:</div>
+          <div class="radio" id="customFlashModeOptions"></div>
+        </div>
+        <br>
+      </div>
 
       <div class="container inst-button">
         <esp-web-install-button id="inst" manifest="">

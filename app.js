@@ -107,7 +107,10 @@
    * by ESP Web Tools exactly like a static file path). Cached per
    * (file, size) - the same pair is requested by every firmware variant of
    * every release in the dropdown, so without this every one of them would
-   * re-fetch and re-hash the same bytes.
+   * re-fetch and re-hash the same bytes. A failed attempt (network error,
+   * bad response) removes its own cache entry instead of caching the
+   * rejection forever - a transient failure shouldn't permanently break
+   * this (file, size) pair for the rest of the page session.
    */
   function getPatchedBootloaderUrl(fileName, flashSizeId) {
     const key = fileName + '|' + flashSizeId;
@@ -117,6 +120,10 @@
         .then(function (buf) { return patchBootloaderFlashSize(buf, flashSizeId); })
         .then(function (patched) {
           return URL.createObjectURL(new Blob([patched], { type: 'application/octet-stream' }));
+        })
+        .catch(function (err) {
+          bootloaderPatchCache.delete(key);
+          throw err;
         }));
     }
     return bootloaderPatchCache.get(key);
@@ -149,8 +156,13 @@
       // patching is known-good (see bin/boot/README.md). flashModeId picks
       // between DIO (default) and QIO bootloader files - see
       // resolveFlashMode / FLASH_MODE_BOOTLOADERS above.
-      bootParts: (flashSizeId, flashModeId) => {
-        const src = FLASH_MODE_BOOTLOADERS['ESP32'][resolveFlashMode('ESP32', flashModeId)];
+      // flashModes: both DIO and QIO bootloaders are real committed files
+      // (see bin/boot/), available for the Custom firmware tab even though
+      // WLED itself only ever publishes a DIO release asset for this chip.
+      flashModes: ['dio', 'qio'],
+      bootParts: (flashSizeId, flashModeId, explicitMode) => {
+        const mode = explicitMode ? flashModeId : resolveFlashMode('ESP32', flashModeId);
+        const src = FLASH_MODE_BOOTLOADERS['ESP32'][mode];
         if (flashSizeId === '8MB') {
           return Promise.resolve([
             { path: bootloaderBase + src, offset: 4096 },
@@ -177,8 +189,10 @@
       // (default) and QIO bootloader builds, both real PlatformIO builds
       // rather than anything patched, since flash mode is compiled-in
       // bootloader logic, not a header field (see bin/boot/README.md).
-      bootParts: (flashSizeId, flashModeId) => {
-        const src = FLASH_MODE_BOOTLOADERS['ESP32-C3'][resolveFlashMode('ESP32-C3', flashModeId)];
+      flashModes: ['dio', 'qio'],
+      bootParts: (flashSizeId, flashModeId, explicitMode) => {
+        const mode = explicitMode ? flashModeId : resolveFlashMode('ESP32-C3', flashModeId);
+        const src = FLASH_MODE_BOOTLOADERS['ESP32-C3'][mode];
         if (flashSizeId === '8MB') {
           return Promise.resolve([
             { path: bootloaderBase + src, offset: 0 },
@@ -204,8 +218,10 @@
       // needed at that size regardless of mode), 8MB/16MB re-flag whichever
       // mode was resolved. See resolveFlashMode / FLASH_MODE_BOOTLOADERS
       // above.
-      bootParts: (flashSizeId, flashModeId) => {
-        const src = FLASH_MODE_BOOTLOADERS['ESP32-S2'][resolveFlashMode('ESP32-S2', flashModeId)];
+      flashModes: ['dio', 'qio'],
+      bootParts: (flashSizeId, flashModeId, explicitMode) => {
+        const mode = explicitMode ? flashModeId : resolveFlashMode('ESP32-S2', flashModeId);
+        const src = FLASH_MODE_BOOTLOADERS['ESP32-S2'][mode];
         if (flashSizeId === '8MB' || flashSizeId === '16MB') {
           const partitions = flashSizeId === '16MB' ? 'partitions_s2_16m.bin' : 'partitions_s2_8m.bin';
           return getPatchedBootloaderUrl(src, flashSizeId).then((url) => [
@@ -223,18 +239,31 @@
     'ESP32-S3': {
       chipFamily: 'ESP32-S3',
       defaultFlashSize: '8MB',
+      // flashSizes/flashModes are the Custom firmware tab's source of
+      // truth (see app.js's Custom-mode section below) - DIO is not
+      // listed: Arduino-ESP32 v3.x's precompiled esp32-arduino-libs only
+      // ships QIO/qio_opi/opi_opi sdkconfig variants for this chip, no
+      // plain DIO at all (see bin/boot/README.md's "What's actually
+      // buildable" section) - not just unbuilt, genuinely not buildable
+      // with today's toolchain.
+      flashSizes: ['4MB', '8MB', '16MB', '32MB'],
+      flashModes: ['qio', 'opi'],
       // 8MB (bootloader_s3.bin, QIO) is the canonical reference bootloader,
-      // used as-is; 4MB/16MB are that same file re-flagged client-side (see
-      // getPatchedBootloaderUrl above). No normal-variant release asset
-      // needs OPI mode, so resolveFlashMode never actually picks anything
-      // but QIO here - the OPI bootloader (bootloader_s3_opi.bin) is real
-      // and committed, but only wired into the Waveshare HUB75 layout
-      // below, the one place a matching firmware asset exists for it (see
-      // bin/boot/README.md's "Flash mode" section).
-      bootParts: (flashSizeId, flashModeId) => {
-        const src = FLASH_MODE_BOOTLOADERS['ESP32-S3'][resolveFlashMode('ESP32-S3', flashModeId)];
-        if (flashSizeId === '4MB' || flashSizeId === '16MB') {
-          const partitions = flashSizeId === '16MB' ? 'partitions_s3_16m.bin' : 'partitions_s3_4m.bin';
+      // used as-is; 4MB/16MB/32MB are that same file (or bootloader_s3_opi.bin,
+      // for OPI) re-flagged client-side (see getPatchedBootloaderUrl above).
+      // No normal-variant release asset needs OPI mode, so resolveFlashMode
+      // never actually picks anything but QIO here - the OPI bootloader
+      // (bootloader_s3_opi.bin) is real and committed, wired into the
+      // Waveshare HUB75 layout below and, via the Custom firmware tab,
+      // directly selectable too (see bin/boot/README.md's "Flash mode"
+      // section).
+      bootParts: (flashSizeId, flashModeId, explicitMode) => {
+        const mode = explicitMode ? flashModeId : resolveFlashMode('ESP32-S3', flashModeId);
+        const src = FLASH_MODE_BOOTLOADERS['ESP32-S3'][mode];
+        if (flashSizeId === '4MB' || flashSizeId === '16MB' || flashSizeId === '32MB') {
+          const partitions = flashSizeId === '16MB' ? 'partitions_s3_16m.bin'
+            : flashSizeId === '32MB' ? 'partitions_s3_32m.bin'
+            : 'partitions_s3_4m.bin';
           return getPatchedBootloaderUrl(src, flashSizeId).then((url) => [
             { path: url, offset: 0 },
             { path: partitionBase + partitions, offset: 32768 }
@@ -250,8 +279,129 @@
     'ESP8266': {
       chipFamily: 'ESP8266',
       defaultFlashSize: '4MB',
+      // No flash-mode concept at all - a flat image, not a bootloader +
+      // partition table + app layout (see bootParts below). The Custom
+      // firmware tab hides its flash-mode row entirely for this chip.
+      flashSizes: ['1MB', '2MB', '4MB'],
+      flashModes: [],
       bootParts: () => [],
       firmwareOffset: 0
+    },
+    // ESP32-C6, -C5 and -P4 ship from WLED's nightly builds (CI currently
+    // paused pending reactivation - see bin/boot/README.md). No flash-mode
+    // axis for any of them in the release-driven flow - each publishes a
+    // single native mode (QIO) - and Dual/Octal buildability for these
+    // three newer chips is unverified, so the Custom firmware tab only
+    // offers QIO for them too (see the design spec's capability table).
+    'ESP32-C6': {
+      chipFamily: 'ESP32-C6',
+      defaultFlashSize: '4MB',
+      // Only 4MB is a published release size (VARIANTS below) - 8MB/16MB
+      // are Custom-tab-only, offered because the partition tables they
+      // need are already here, shared byte-for-byte with other chips at
+      // those sizes (same source CSV in WLED's platformio.ini - confirmed
+      // for 8MB via a real esp32c6dev_8MB build: its partitions.bin and a
+      // client-side-patched bootloader_c6_4m.bin both matched byte-for-byte
+      // against the existing shared 8MB files; 16MB shares its CSV path
+      // with ESP32/-C3/-S2/-S3/-P4's 16MB envs the same way). bootloader
+      // offset is 0x0 (confirmed via esptool's
+      // CHIP_DEFS["esp32c6"].BOOTLOADER_FLASH_OFFSET), same as ESP32-C3/-S3.
+      flashSizes: ['4MB', '8MB', '16MB'],
+      // flashSizes is the Custom tab's full list; releaseFlashSizes narrows
+      // what the release-driven flow treats as a real match for the one
+      // published 4MB asset (see resolveSuffix) - 8MB/16MB stay reachable
+      // only through the Custom tab until they've seen real-hardware use,
+      // same conservative stance as the "Dual/Octal unverified" note below.
+      releaseFlashSizes: ['4MB'],
+      flashModes: ['qio'],
+      bootParts: (flashSizeId) => {
+        // Only 8MB/16MB are patched; any other value (including a stray
+        // 1MB/2MB from the release-driven dropdown's full-matrix probe for
+        // this fixed-suffix chip - see generateManifest/resolveSuffix)
+        // safely falls through to the native 4MB file, same defensive
+        // clamp ESP32's bootParts above uses.
+        if (flashSizeId !== '8MB' && flashSizeId !== '16MB') {
+          return Promise.resolve([
+            { path: bootloaderBase + 'esp32-c6/bootloader_c6_4m.bin', offset: 0 },
+            { path: partitionBase + 'partitions_c3_4m.bin', offset: 32768 }
+          ]);
+        }
+        const partitionFile = flashSizeId === '16MB' ? 'partitions_esp32_16m.bin' : 'partitions_esp32_8m.bin';
+        return getPatchedBootloaderUrl('esp32-c6/bootloader_c6_4m.bin', flashSizeId).then((url) => [
+          { path: url, offset: 0 },
+          { path: partitionBase + partitionFile, offset: 32768 }
+        ]);
+      },
+      firmwareOffset: 65536
+    },
+    'ESP32-C5': {
+      chipFamily: 'ESP32-C5',
+      defaultFlashSize: '8MB',
+      // flashSizes is the Custom firmware tab's source of truth (the
+      // release-driven flow instead derives availability from VARIANTS'
+      // per-size suffix map - see getFlashSizeAvailability). 16MB/32MB are
+      // Custom-tab-only (no published release asset) - same shared-CSV
+      // reasoning as ESP32-C6 above: 16MB shares its partition CSV with
+      // ESP32/-C3/-S2/-S3/-C6/-P4's 16MB envs, 32MB with -S3's Waveshare
+      // layout and ESP32-P4's 32MB env.
+      flashSizes: ['4MB', '8MB', '16MB', '32MB'],
+      flashModes: ['qio'],
+      // 8MB (bootloader_c5.bin) is the canonical reference bootloader, used
+      // as-is; every other size is that same file re-flagged client-side.
+      // ESP32-C5's bootloader offset is 0x2000 (confirmed via esptool's
+      // CHIP_DEFS["esp32c5"].BOOTLOADER_FLASH_OFFSET) - unlike every other
+      // chip here, not 0x0 or 0x1000.
+      bootParts: (flashSizeId) => {
+        // Only 4MB/16MB/32MB are patched; any other value (including a
+        // stray 1MB/2MB from the release-driven dropdown's full-matrix
+        // probe for the 8MB-axis variant - see
+        // generateManifest/resolveSuffix) safely falls through to the
+        // native 8MB file, same defensive clamp ESP32's bootParts above
+        // uses.
+        const partitionFiles = { '4MB': 'partitions_c5_4m.bin', '16MB': 'partitions_esp32_16m.bin', '32MB': 'partitions_s3_32m.bin' };
+        if (!partitionFiles[flashSizeId]) {
+          return Promise.resolve([
+            { path: bootloaderBase + 'esp32-c5/bootloader_c5.bin', offset: 8192 },
+            { path: partitionBase + 'partitions_esp32_8m.bin', offset: 32768 }
+          ]);
+        }
+        return getPatchedBootloaderUrl('esp32-c5/bootloader_c5.bin', flashSizeId).then((url) => [
+          { path: url, offset: 8192 },
+          { path: partitionBase + partitionFiles[flashSizeId], offset: 32768 }
+        ]);
+      },
+      firmwareOffset: 65536
+    },
+    'ESP32-P4': {
+      chipFamily: 'ESP32-P4',
+      defaultFlashSize: '16MB',
+      // Only 16MB is a published release size - 32MB is Custom-tab-only,
+      // sharing its partition CSV with ESP32-S3's Waveshare layout and
+      // ESP32-C5's 32MB entry above (same shared-CSV reasoning). No
+      // on-chip Wi-Fi/BT (boards pair it with an ESP32-C6 co-processor via
+      // ESP-Hosted, pre-flashed on the board already), but that's still
+      // one chip/one USB port to flash from this installer's perspective.
+      // Bootloader offset is 0x2000, same as ESP32-C5 (confirmed via
+      // esptool's CHIP_DEFS["esp32p4"].BOOTLOADER_FLASH_OFFSET).
+      flashSizes: ['16MB', '32MB'],
+      // Same reasoning as ESP32-C6's releaseFlashSizes above: 32MB is
+      // Custom-tab-only until it's seen real-hardware use - the release
+      // flow stays restricted to the one real 16MB asset.
+      releaseFlashSizes: ['16MB'],
+      flashModes: ['qio'],
+      bootParts: (flashSizeId) => {
+        if (flashSizeId === '32MB') {
+          return getPatchedBootloaderUrl('esp32-p4/bootloader_p4_16m.bin', '32MB').then((url) => [
+            { path: url, offset: 8192 },
+            { path: partitionBase + 'partitions_s3_32m.bin', offset: 32768 }
+          ]);
+        }
+        return Promise.resolve([
+          { path: bootloaderBase + 'esp32-p4/bootloader_p4_16m.bin', offset: 8192 },
+          { path: partitionBase + 'partitions_esp32_16m.bin', offset: 32768 }
+        ]);
+      },
+      firmwareOffset: 65536
     }
   };
 
@@ -262,7 +412,8 @@
     { id: '2MB', label: '2MB' },
     { id: '4MB', label: '4MB' },
     { id: '8MB', label: '8MB' },
-    { id: '16MB', label: '16MB' }
+    { id: '16MB', label: '16MB' },
+    { id: '32MB', label: '32MB' }
   ];
   const DEFAULT_FLASH_SIZE = '4MB';
 
@@ -373,7 +524,10 @@
       // an opt-in via the memory-type row, not the default, even though
       // most 8MB S3 dev boards do have it.
       'ESP32-S3': { '4MB': '_ESP32-S3_4M_qspi.bin', '8MB': '_ESP32-S3_8MB_none.bin', '16MB': '_ESP32-S3_16MB_opi.bin' },
-      'ESP8266':  { '1MB': '_ESP01.bin', '2MB': '_ESP02.bin', '4MB': '_ESP8266.bin' }
+      'ESP8266':  { '1MB': '_ESP01.bin', '2MB': '_ESP02.bin', '4MB': '_ESP8266.bin' },
+      'ESP32-C6': '_ESP32-C6_4MB.bin',
+      'ESP32-C5': { '4MB': '_ESP32-C5.bin', '8MB': '_ESP32-C5_8MB_qspi.bin' },
+      'ESP32-P4': '_ESP32-P4_16MB.bin'
     },
     ethernet: {
       'ESP32': '_ESP32_Ethernet.bin'
@@ -527,10 +681,33 @@
     return entry !== null && typeof entry === 'object';
   }
 
-  /** Resolve the asset suffix for a chip, given the globally selected flash size. */
+  /**
+   * Resolve the asset suffix for a chip, given the globally selected flash
+   * size. A missing/falsy flashSizeId (not yet selected) falls back to the
+   * chip's own default size - but a *specific*, unsupported size must
+   * resolve to no suffix at all, not silently match anyway:
+   * - A fixed (non-axis) entry is the same asset at every size *this chip
+   *   declares support for* (CHIP_CONFIG[chip].flashSizes) - matching it
+   *   for a size outside that list (e.g. a 32MB-capable chip's single
+   *   asset showing up for an ESP32 that tops out at 16MB, now that 32MB
+   *   is a selectable row at all) would pair a real asset with whatever
+   *   bootParts' own fallback does for a size it doesn't recognize, which
+   *   is a silent mismatch, not a safe default.
+   * - An axis entry (e.g. ESP32-C5 has no 16MB/32MB key - those are
+   *   Custom-tab-only, paired via CHIP_CONFIG.flashSizes/bootParts
+   *   instead, not a real release asset) must likewise resolve to nothing
+   *   for a key it doesn't have, not fall back to a different size's
+   *   asset.
+   */
   function resolveSuffix(entry, chip, flashSizeId) {
-    if (!hasFlashAxis(entry)) return entry;
-    return entry[flashSizeId] || entry[CHIP_CONFIG[chip].defaultFlashSize];
+    if (!hasFlashAxis(entry)) {
+      if (!flashSizeId) return entry;
+      const config = CHIP_CONFIG[chip];
+      const sizes = (config && (config.releaseFlashSizes || config.flashSizes)) || [];
+      return sizes.indexOf(flashSizeId) !== -1 ? entry : null;
+    }
+    if (!flashSizeId) return entry[CHIP_CONFIG[chip].defaultFlashSize];
+    return entry[flashSizeId] || null;
   }
 
   /** Find a release asset whose name ends with `suffix` (ignore .gz files). */
@@ -541,9 +718,16 @@
     }) || null;
   }
 
-  /** Rewrite a GitHub release asset URL to WLED's CORS-enabled download mirror. */
+  /**
+   * Rewrite a GitHub release asset URL to WLED's CORS-enabled download
+   * mirror. Only applies to actual github.com/githubusercontent.com asset
+   * URLs - anything else (e.g. a local path from a ?mockReleases= fixture,
+   * see loadReleases) is left as-is, since there's no mirror for it.
+   */
   function mirrorUrl(githubUrl) {
-    return DOWNLOAD_MIRROR + new URL(githubUrl).pathname;
+    const url = new URL(githubUrl, window.location.href);
+    if (!/(^|\.)(github\.com|githubusercontent\.com)$/.test(url.hostname)) return githubUrl;
+    return DOWNLOAD_MIRROR + url.pathname;
   }
 
   /** Extract the WLED version string from asset filenames (for nightly). */
@@ -680,7 +864,8 @@
     const chipEntries = VARIANTS[variantName];
 
     function fixedSizes(chip) {
-      return (CHIP_CONFIG[chip] && CHIP_CONFIG[chip].flashSizes) || [];
+      const config = CHIP_CONFIG[chip];
+      return (config && (config.releaseFlashSizes || config.flashSizes)) || [];
     }
 
     const axisChips = Object.keys(chipEntries).filter(function (chip) {
@@ -767,64 +952,82 @@
   // Dropdown population
   // ---------------------------------------------------------------------
 
+  /** True if a variant's availability data shows at least one real chip/size match. */
+  function hasAnyMatch(flashSizeAvailability) {
+    return Object.keys(flashSizeAvailability.chipsBySize).some(function (size) {
+      return flashSizeAvailability.chipsBySize[size].length > 0;
+    });
+  }
+
   /**
-   * Create a single <option> element for a release. All variant x flash-size
-   * x memory-type x flash-mode manifests are pre-generated as blob URLs and
-   * stashed on the option so the UI code can look them up synchronously.
-   * The memory-type/flash-mode fan-out only happens for "normal" (the only
-   * variant with these alternate builds) - every other variant just
-   * generates one manifest per flash size, stored under the
-   * "standard|default" key, same as before these axes existed. Memory type
-   * and flash mode are independent per-chip overrides within the same
-   * manifest (see generateManifest), so every combination of the two needs
-   * its own manifest - stored under a composite "memTypeId|flashModeId" key
-   * rather than a third nesting level.
+   * Create a single <option> element for a release. Only cheap,
+   * fetch-free availability data (which chip/size/mode/memtype
+   * combinations have a real matching asset - see getFlashSizeAvailability
+   * et al.) is computed up front; manifests themselves are built lazily,
+   * on demand, by getManifestUrlLazy/getHub75ManifestUrlLazy the first
+   * time a given combination is actually selected - see setManifest. This
+   * is what makes createOption synchronous: unlike generateManifest, none
+   * of the availability checks ever call a chip's bootParts, so nothing
+   * here fetches or patches a bootloader.
    */
-  async function createOption(release) {
+  function createOption(release) {
     const opt = document.createElement('option');
     opt.textContent = getDisplayVersion(release);
 
-    const manifests = {}; // variant -> flashSizeId -> "memTypeId|flashModeId" -> manifest URL
-    const availability = {}; // variant -> { hasAxis, availability }
+    const availability = {}; // variant -> { hasAxis, chipsBySize }
+    const variantHasAny = {}; // variant -> bool (replaces the old "opt._manifests[id] exists" check)
     let hasPlain = false;
 
     for (const variantName in VARIANTS) {
-      const bySize = {};
-      for (const fs of FLASH_SIZES) {
-        const byKey = {};
-        const memTypeIds = variantName === 'normal' ? MEMORY_TYPE_IDS : [DEFAULT_MEMORY_TYPE];
-        const flashModeIds = variantName === 'normal' ? FLASH_MODE_IDS : [DEFAULT_FLASH_MODE];
-        for (const memId of memTypeIds) {
-          for (const modeId of flashModeIds) {
-            const manifest = await generateManifest(release, variantName, fs.id, memId, modeId);
-            if (manifest) byKey[memId + '|' + modeId] = createManifestUrl(manifest);
-          }
-        }
-        if (Object.keys(byKey).length > 0) bySize[fs.id] = byKey;
-      }
       availability[variantName] = getFlashSizeAvailability(release, variantName);
-      if (Object.keys(bySize).length > 0) {
-        manifests[variantName] = bySize;
-        if (variantName === 'normal') hasPlain = true;
-      }
+      variantHasAny[variantName] = hasAnyMatch(availability[variantName]);
+      if (variantName === 'normal' && variantHasAny[variantName]) hasPlain = true;
     }
 
-    manifests.hub75 = {};
     const hub75Availability = {};
-    for (const layout of HUB75_LAYOUTS) {
-      const manifest = await generateHub75Manifest(release, layout.id);
-      hub75Availability[layout.id] = !!manifest;
-      if (manifest) manifests.hub75[layout.id] = createManifestUrl(manifest);
-    }
-    if (Object.keys(manifests.hub75).length === 0) delete manifests.hub75;
+    HUB75_LAYOUTS.forEach(function (layout) {
+      hub75Availability[layout.id] = !!findAsset(release.assets, layout.suffix);
+    });
+    variantHasAny.hub75 = Object.keys(hub75Availability).some(function (id) { return hub75Availability[id]; });
 
     if (!hasPlain) return null;
 
-    opt._manifests = manifests;
     opt._flashAvailability = availability;
+    opt._variantHasAny = variantHasAny;
     opt._hub75Availability = hub75Availability;
     opt._release = release;
+    opt._manifestCache = {}; // lazily filled per-combination, see getManifestUrlLazy
     return opt;
+  }
+
+  /**
+   * Look up (or lazily build) the manifest blob URL for one variant/size/
+   * memtype/mode combination on a release option, caching the result on
+   * the option itself so re-selecting the same combination later in the
+   * session is instant. The actual fetch+patch work (getPatchedBootloaderUrl)
+   * only ever happens here, the first time a given combination is asked
+   * for - see the module-level comment on bootloaderPatchCache for why
+   * that part is cached too, independent of this per-option cache.
+   */
+  function getManifestUrlLazy(opt, variantName, flashSizeId, memTypeId, flashModeId) {
+    const key = variantName + '|' + flashSizeId + '|' + memTypeId + '|' + flashModeId;
+    if (!opt._manifestCache[key]) {
+      opt._manifestCache[key] = generateManifest(opt._release, variantName, flashSizeId, memTypeId, flashModeId)
+        .then(function (manifest) { return manifest ? createManifestUrl(manifest) : null; })
+        .catch(function (err) { delete opt._manifestCache[key]; throw err; });
+    }
+    return opt._manifestCache[key];
+  }
+
+  /** Same idea as getManifestUrlLazy, for a single HUB75 layout. */
+  function getHub75ManifestUrlLazy(opt, layoutId) {
+    const key = 'hub75|' + layoutId;
+    if (!opt._manifestCache[key]) {
+      opt._manifestCache[key] = generateHub75Manifest(opt._release, layoutId)
+        .then(function (manifest) { return manifest ? createManifestUrl(manifest) : null; })
+        .catch(function (err) { delete opt._manifestCache[key]; throw err; });
+    }
+    return opt._manifestCache[key];
   }
 
   /**
@@ -955,7 +1158,7 @@
     VARIANT_IDS.forEach(function (id) {
       const input = document.getElementById(id);
       const label = document.getElementById(id + '_label');
-      const available = !!(opt._manifests && opt._manifests[id]);
+      const available = !!(opt._variantHasAny && opt._variantHasAny[id]);
       input.disabled = !available;
       label.classList.toggle('disabled__label', !available);
       label.classList.toggle('radio__label', available);
@@ -1145,45 +1348,112 @@
     }
   }
 
-  /** Apply current release/variant/size selections and set install manifest URL. */
-  function setManifest() {
+  /**
+   * Shared by setManifest/applyCustomManifest: bumped at the start of
+   * either, so a result from a now-superseded call (an older selection,
+   * or a mode switch that happened while a fetch+patch was still in
+   * flight) can tell it's stale and skip applying itself instead of
+   * overwriting whatever the latest call already set.
+   */
+  let manifestGeneration = 0;
+
+  /**
+   * The generation currently being built by setManifest/applyCustomManifest,
+   * or 0 when neither has work in flight. Lets checkProxyHealth's success
+   * callback tell "a build for the current selection is still running" from
+   * "nothing is running, safe to flip Install on" - otherwise completing the
+   * one-time proxy check could enable Install a moment before the manifest
+   * it would install is actually ready.
+   */
+  let pendingManifestBuild = 0;
+
+  /**
+   * Apply current release/variant/size selections and set install manifest
+   * URL. Async: the manifest for whichever combination is now selected is
+   * built lazily on first use (see getManifestUrlLazy/getHub75ManifestUrlLazy)
+   * rather than looked up from an all-combinations-precomputed table, so
+   * this may need to actually fetch+patch a bootloader. installBtn is
+   * disabled for that gap - same convention as the Custom firmware tab's
+   * applyCustomManifest - and restored to the release-driven flow's own
+   * enabled state (gated on proxyHealthOk - true only once the one-time
+   * proxy check has actually *succeeded*, not merely started - exactly
+   * like onUiModeChange's release-driven branch, which now just calls
+   * this instead of also doing its own restore) once the manifest is
+   * ready. The old per-combination fallback-to-any-available-key dance is
+   * gone: updateFlashSizeAvailability/updateMemoryTypeAvailability/
+   * updateFlashModeAvailability (called below, before the corrected
+   * selections are read) already correct the checked radio to one that's
+   * actually available, so the combination this function asks
+   * getManifestUrlLazy for is always one getFlashSizeAvailability already
+   * confirmed has a real match.
+   */
+  async function setManifest() {
+    const myGeneration = ++manifestGeneration;
+    pendingManifestBuild = myGeneration;
     const opt = currentOption();
-    if (!opt || !opt._manifests) return;
+    if (!opt) { pendingManifestBuild = 0; return; }
 
     updateVariantAvailability(opt);
     let variantName = selectedVariant();
-    if (!opt._manifests[variantName]) {
+    if (!opt._variantHasAny[variantName]) {
       resetVariant();
       variantName = 'normal';
     }
     updateSecondaryRow(opt, variantName);
 
+    const installBtn = document.getElementById('installBtn');
+    installBtn.disabled = true;
+
     let manifestUrl;
-    if (variantName === 'hub75') {
-      document.getElementById('memoryTypeRow').hidden = true;
-      document.getElementById('flashModeRow').hidden = true;
+    try {
+      if (variantName === 'hub75') {
+        document.getElementById('memoryTypeRow').hidden = true;
+        document.getElementById('flashModeRow').hidden = true;
 
-      const layoutId = selectedLayout();
-      manifestUrl = opt._manifests.hub75[layoutId]
-        || opt._manifests.hub75[Object.keys(opt._manifests.hub75)[0]];
-    } else {
-      // Read flash size fresh - updateSecondaryRow (via updateFlashSizeAvailability)
-      // may have just corrected the checked button to a still-available one.
-      const flashSizeId = selectedFlashSize();
-      updateMemoryTypeAvailability(opt, variantName, flashSizeId);
-      updateFlashModeAvailability(opt, variantName, flashSizeId);
+        const layoutId = selectedLayout();
+        manifestUrl = await getHub75ManifestUrlLazy(opt, layoutId);
+      } else {
+        // Read flash size fresh - updateSecondaryRow (via updateFlashSizeAvailability)
+        // may have just corrected the checked button to a still-available one.
+        const flashSizeId = selectedFlashSize();
+        updateMemoryTypeAvailability(opt, variantName, flashSizeId);
+        updateFlashModeAvailability(opt, variantName, flashSizeId);
 
-      const byKey = opt._manifests[variantName][flashSizeId]
-        || opt._manifests[variantName][Object.keys(opt._manifests[variantName])[0]];
-      // Same idea: read memory type / flash mode after their own update*Availability corrections above.
-      const key = selectedMemoryType() + '|' + selectedFlashMode();
-      manifestUrl = byKey[key] || byKey[Object.keys(byKey)[0]];
+        // Same idea: read memory type / flash mode after their own update*Availability corrections above.
+        const memTypeId = selectedMemoryType();
+        const flashModeId = selectedFlashMode();
+        manifestUrl = await getManifestUrlLazy(opt, variantName, flashSizeId, memTypeId, flashModeId);
+      }
+    } catch (err) {
+      console.warn('Failed to build the release manifest for the current selection.', err);
+      if (myGeneration === manifestGeneration) {
+        pendingManifestBuild = 0;
+        installBtn.disabled = true;
+      }
+      return;
     }
 
+    // A newer call (another selection, or a switch to Custom mode) started
+    // while the await above was in flight - let that one own the final
+    // state instead of clobbering it with this now-stale result.
+    if (myGeneration !== manifestGeneration || selectedUiMode() === 'custom') return;
+
+    // No chip actually matches this combination (e.g. Basic mode's fixed
+    // 4MB default isn't a real size for the current release/variant) -
+    // leave Install disabled rather than attach a null/invalid manifest.
+    if (!manifestUrl) {
+      console.warn('No firmware asset matches the current selection.');
+      pendingManifestBuild = 0;
+      installBtn.disabled = true;
+      return;
+    }
+
+    pendingManifestBuild = 0;
     forceBasicMode();
 
     document.getElementById('inst').setAttribute('manifest', manifestUrl);
     document.getElementById('verstr').textContent = opt.text;
+    installBtn.disabled = !proxyHealthOk;
   }
 
   /** Reset variant selection to the default "normal" option. */
@@ -1208,20 +1478,39 @@
     document.getElementById('serialHelp').hidden = false;
   }
 
-  /** Show a release-loading failure panel. */
+  /**
+   * Show a release-loading failure panel. Hides only the release-driven
+   * panel, not the whole #flasher - the mode switcher and Custom tab
+   * don't depend on GitHub releases loading at all, so a user flashing
+   * their own file shouldn't lose access to that just because the
+   * release list failed to fetch.
+   */
   function showLoadError() {
-    document.getElementById('flasher').hidden = true;
+    document.getElementById('releaseDrivenPanel').hidden = true;
     document.getElementById('loadError').hidden = false;
   }
 
-  /** Show a download-blocked panel when firmware bytes cannot be fetched. */
+  /**
+   * Show a download-blocked panel when firmware bytes cannot be fetched.
+   * Same reasoning as showLoadError: only the release-driven panel is
+   * hidden - the Custom tab flashes a locally-provided file through
+   * locally-hosted boot assets, neither of which goes through the
+   * download.wled.me mirror this check is validating.
+   */
   function showProxyBlocked() {
-    document.getElementById('flasher').hidden = true;
+    document.getElementById('releaseDrivenPanel').hidden = true;
     document.getElementById('proxyBlocked').hidden = false;
   }
 
-  /** Recompute selected manifest after release changes. */
+  /**
+   * Recompute selected manifest after release changes. Custom mode's
+   * manifest is independent of the release dropdown, so a release change
+   * firing while Custom is active (e.g. the initial release list finishing
+   * to load after the user already switched to Custom) must not replace
+   * it with a release manifest.
+   */
   function applySelection() {
+    if (selectedUiMode() === 'custom') return;
     resetVariant();
     setManifest();
   }
@@ -1237,7 +1526,8 @@
   // asset URL, and refuse to enable Install until we know real firmware
   // bytes come back.
 
-  let proxyHealthChecked = false;
+  let proxyHealthChecked = false; // true once the one-time check has started (success or not)
+  let proxyHealthOk = false; // true only once it has actually succeeded
 
   /** Pick a real firmware asset URL for verifying the download mirror. */
   function getHealthCheckUrl(release) {
@@ -1281,8 +1571,19 @@
           if (buf.byteLength === 0) throw new Error('Download mirror returned empty response');
           const view = new Uint8Array(buf);
           if (view[0] !== 0xE9) throw new Error('Download mirror returned invalid firmware data (no ESP image magic byte)');
-          document.getElementById('installBtn').disabled = false;
+          proxyHealthOk = true;
           document.getElementById('proxyChecking').hidden = true;
+          // Custom mode has its own enabled state (file chosen or not),
+          // entirely independent of this release-download check - only
+          // touch installBtn here if a release mode is the one actually
+          // showing right now. Also leave it alone if a manifest build is
+          // still in flight (pendingManifestBuild) - that build's own
+          // completion already applies the right final state once it's
+          // actually ready, and flipping Install on here first would let
+          // it be clicked before the manifest it would install exists.
+          if (selectedUiMode() !== 'custom' && pendingManifestBuild === 0) {
+            document.getElementById('installBtn').disabled = false;
+          }
         });
       })
       .catch(function (err) {
@@ -1297,18 +1598,27 @@
     if (opt && opt._release) checkProxyHealth(opt._release);
   }
 
+  /**
+   * ?mockReleases=<path> loads a local fixture (same shape as the GitHub
+   * releases API) instead of the real API - for testing changes to chip
+   * support (new CHIP_CONFIG/VARIANTS entries, etc.) before WLED has
+   * actually published matching release assets. See mock/README.md. Never
+   * cached, so edits to the fixture show up on the next reload.
+   */
+  const mockReleasesUrl = new URLSearchParams(window.location.search).get('mockReleases');
+
   /** Load releases from cache/API, build UI options, and apply default selection. */
   function loadReleases() {
-    const cached = getCachedReleases();
+    const cached = !mockReleasesUrl && getCachedReleases();
     const releasesPromise = cached
       ? Promise.resolve(cached)
-      : fetch(GITHUB_RELEASES_URL + '?per_page=30')
+      : fetch(mockReleasesUrl || (GITHUB_RELEASES_URL + '?per_page=30'))
         .then(function (res) {
-          if (!res.ok) throw new Error('GitHub API responded with ' + res.status);
+          if (!res.ok) throw new Error((mockReleasesUrl ? 'Mock releases fixture' : 'GitHub API') + ' responded with ' + res.status);
           return res.json();
         })
         .then(function (releases) {
-          cacheReleases(releases);
+          if (!mockReleasesUrl) cacheReleases(releases);
           return releases;
         });
 
@@ -1352,6 +1662,170 @@
   }
 
   // ---------------------------------------------------------------------
+  // Custom firmware mode
+  // ---------------------------------------------------------------------
+  // Lets a user flash their own firmware .bin (own usermods, or a WLED CI
+  // build artifact) instead of a published release. Nothing here touches
+  // the release-driven flow above - no release/variant/memory-type axis
+  // applies once the firmware itself is already a fixed file; the user
+  // just picks chip, flash size, and flash mode directly from
+  // CHIP_CONFIG, and bootParts() is called with explicitMode=true to
+  // bypass resolveFlashMode()'s release-asset gating (see CHIP_CONFIG).
+
+  const CUSTOM_CHIP_ORDER = ['ESP32', 'ESP32-C3', 'ESP32-S2', 'ESP32-S3', 'ESP32-C6', 'ESP32-C5', 'ESP32-P4', 'ESP8266'];
+  const CUSTOM_FLASH_MODE_LABELS = { dio: 'customFmDual', qio: 'customFmQuad', opi: 'customFmOctal' };
+
+  /** Populate the Custom-mode chip <select> once at init. */
+  function populateCustomChipSelect() {
+    const select = document.getElementById('customChipSelect');
+    CUSTOM_CHIP_ORDER.forEach(function (chip) {
+      const opt = document.createElement('option');
+      opt.value = chip;
+      opt.textContent = chip;
+      select.appendChild(opt);
+    });
+    select.value = 'ESP32';
+  }
+
+  /** Build one radio+label pair for a Custom-mode options row. */
+  function buildCustomRadioOption(groupName, value, labelText, labelI18nKey, checked) {
+    const input = document.createElement('input');
+    input.type = 'radio';
+    input.className = 'radio__input';
+    input.name = groupName;
+    input.value = value;
+    input.id = groupName + '_' + value;
+    input.checked = checked;
+
+    const label = document.createElement('label');
+    label.className = 'radio__label';
+    label.htmlFor = input.id;
+    label.textContent = labelText;
+    if (labelI18nKey) label.setAttribute('data-i18n', labelI18nKey);
+
+    const fragment = document.createDocumentFragment();
+    fragment.appendChild(input);
+    fragment.appendChild(label);
+    return fragment;
+  }
+
+  /** Re-render the Custom-mode flash-size/flash-mode options for the given chip. */
+  function renderCustomSizeAndModeOptions(chip) {
+    const config = CHIP_CONFIG[chip];
+
+    const sizeContainer = document.getElementById('customFlashSizeOptions');
+    sizeContainer.innerHTML = '';
+    config.flashSizes.forEach(function (sizeId, i) {
+      sizeContainer.appendChild(buildCustomRadioOption('customflashsize', sizeId, sizeId, null, i === 0));
+    });
+
+    const modeContainer = document.getElementById('customFlashModeOptions');
+    modeContainer.innerHTML = '';
+    config.flashModes.forEach(function (modeId, i) {
+      modeContainer.appendChild(buildCustomRadioOption('customflashmode', modeId, modeId, CUSTOM_FLASH_MODE_LABELS[modeId], i === 0));
+    });
+    document.getElementById('customFlashModeRow').hidden = config.flashModes.length === 0;
+
+    if (typeof i18n_apply === 'function') i18n_apply();
+  }
+
+  /** Build an esp-web-tools manifest for a user-supplied firmware file. */
+  async function buildCustomManifest(chip, flashSizeId, flashModeId, file) {
+    const config = CHIP_CONFIG[chip];
+    const parts = await config.bootParts(flashSizeId, flashModeId, true);
+    parts.push({ path: URL.createObjectURL(file), offset: config.firmwareOffset });
+    return {
+      name: 'WLED',
+      version: 'custom',
+      home_assistant_domain: 'wled',
+      new_install_prompt_erase: true,
+      builds: [{ chipFamily: config.chipFamily, parts: parts }]
+    };
+  }
+
+  /**
+   * Rebuild and apply the Custom-mode manifest from the current
+   * selections, or disable Install if no file is chosen yet. Install is
+   * disabled up front, before the rebuild - the previous selection's
+   * manifest might still be attached and able to flash it, but it no
+   * longer matches what the UI shows as selected. A failed rebuild (e.g.
+   * a bootloader fetch error) is caught rather than left as an unhandled
+   * rejection, leaving Install disabled instead of stuck on a stale
+   * manifest; getPatchedBootloaderUrl/getManifestUrlLazy's own caches
+   * drop a failed attempt's entry so the next call here can retry it
+   * instead of replaying the same rejection forever. Guarded by the same
+   * generation counter as setManifest, for the same reason: a result from
+   * a superseded call (an older chip/size/mode pick, or a mode switch
+   * away from Custom) must not overwrite whatever the latest call set.
+   */
+  async function applyCustomManifest() {
+    const myGeneration = ++manifestGeneration;
+    pendingManifestBuild = myGeneration;
+    const file = document.getElementById('customFirmwareInput').files[0];
+    const installBtn = document.getElementById('installBtn');
+    installBtn.disabled = true;
+    if (!file) { pendingManifestBuild = 0; return; }
+
+    const chip = document.getElementById('customChipSelect').value;
+    const sizeChecked = document.querySelector('#customFlashSizeOptions input:checked');
+    const modeChecked = document.querySelector('#customFlashModeOptions input:checked');
+    const flashSizeId = sizeChecked ? sizeChecked.value : CHIP_CONFIG[chip].defaultFlashSize;
+    const flashModeId = modeChecked ? modeChecked.value : null;
+
+    let manifest;
+    try {
+      manifest = await buildCustomManifest(chip, flashSizeId, flashModeId, file);
+    } catch (err) {
+      console.warn('Failed to build the Custom firmware manifest.', err);
+      if (myGeneration === manifestGeneration) {
+        pendingManifestBuild = 0;
+        installBtn.disabled = true;
+      }
+      return;
+    }
+
+    if (myGeneration !== manifestGeneration || selectedUiMode() !== 'custom') return;
+    pendingManifestBuild = 0;
+    document.getElementById('inst').setAttribute('manifest', createManifestUrl(manifest));
+    installBtn.disabled = false;
+  }
+
+  /** Switch the visible panel (release-driven vs. Custom) and refresh whichever is now active. */
+  function onUiModeChange() {
+    const mode = selectedUiMode();
+    const isCustom = mode === 'custom';
+    // A load/proxy-mirror error leaves releaseDrivenPanel hidden with its
+    // own error panel shown in its place (see showLoadError/showProxyBlocked)
+    // - switching to a non-Custom mode must not blindly re-reveal it, since
+    // that'd show an empty/broken release panel alongside the error message.
+    const releaseBroken = !document.getElementById('loadError').hidden
+      || !document.getElementById('proxyBlocked').hidden;
+    document.getElementById('releaseDrivenPanel').hidden = isCustom || releaseBroken;
+    document.getElementById('customPanel').hidden = !isCustom;
+
+    if (isCustom) {
+      renderCustomSizeAndModeOptions(document.getElementById('customChipSelect').value);
+      applyCustomManifest();
+    } else if (!releaseBroken) {
+      // setManifest() now handles installBtn.disabled itself (disabled
+      // while it lazily builds/looks up the current combination's
+      // manifest, restored to !proxyHealthOk once ready) - no need to
+      // separately undo whatever applyCustomManifest() left it as.
+      setManifest();
+    } else {
+      // Switching to Basic/Advanced while the release flow is broken: there's
+      // nothing to build, and whatever applyCustomManifest() left attached
+      // (a working Custom manifest, possibly Install-enabled) must not stay
+      // installable under a release-mode label it no longer matches.
+      // Bumping the generation also invalidates any build still in flight,
+      // so it can't apply itself and re-enable Install after this.
+      ++manifestGeneration;
+      pendingManifestBuild = 0;
+      document.getElementById('installBtn').disabled = true;
+    }
+  }
+
+  // ---------------------------------------------------------------------
   // Wire up DOM events once the document is ready
   // ---------------------------------------------------------------------
 
@@ -1362,13 +1836,23 @@
     loadBuildInfo();
 
     document.getElementById('ver').addEventListener('change', applySelection);
-    document.getElementById('uiModeRow').addEventListener('change', setManifest);
+    document.getElementById('uiModeRow').addEventListener('change', onUiModeChange);
     document.getElementById('versionGroup').addEventListener('change', setManifest);
     document.getElementById('flashSizeRow').addEventListener('change', setManifest);
     document.getElementById('memoryTypeRow').addEventListener('change', setManifest);
     document.getElementById('flashModeRow').addEventListener('change', setManifest);
     document.getElementById('layoutRow').addEventListener('change', setManifest);
     document.getElementById('showSerialHelp').addEventListener('click', showSerialHelp);
+
+    populateCustomChipSelect();
+    renderCustomSizeAndModeOptions(document.getElementById('customChipSelect').value);
+    document.getElementById('customFirmwareInput').addEventListener('change', applyCustomManifest);
+    document.getElementById('customChipSelect').addEventListener('change', function () {
+      renderCustomSizeAndModeOptions(this.value);
+      applyCustomManifest();
+    });
+    document.getElementById('customFlashSizeOptions').addEventListener('change', applyCustomManifest);
+    document.getElementById('customFlashModeOptions').addEventListener('change', applyCustomManifest);
 
     loadReleases();
   }
